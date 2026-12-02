@@ -1,0 +1,78 @@
+name: zz-remote-run
+# Temporary (Claude session): runs commands on this branch and reports the result as annotations.
+on:
+  push:
+    branches: ['zz-run/**']
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PUSH_TO: 'renovate/kotlin'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - if: ${{ '17' != 'none' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+      - if: ${{ '17' != 'none' }}
+        uses: gradle/actions/setup-gradle@v4
+      - if: ${{ 'no' == 'yes' }}
+        uses: astral-sh/setup-uv@v6
+      - name: Run
+        shell: bash
+        run: |
+          set +e
+          (
+          sed -i "s/KOTLIN_2_0/KOTLIN_2_2/g" build.gradle.kts
+          grep -n "KOTLIN_2_" build.gradle.kts
+          ./gradlew detekt ktlintCheck diktatCheck --no-daemon --continue; echo "lint rc=$?"
+          ./gradlew build -x koverVerify --no-daemon; echo "build rc=$?"
+          ) > "$RUNNER_TEMP/out.log" 2>&1
+          echo $? > "$RUNNER_TEMP/rc"
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          git add -A -- . ':!.github/workflows/zz-remote-run.yml' 2>/dev/null; git diff --cached --stat HEAD -- . ':!.github/workflows/zz-remote-run.yml' > "$RUNNER_TEMP/stat.txt"
+          git diff --cached HEAD -- . ':!.github/workflows/zz-remote-run.yml' ':!*.png' ':!*.jpg' ':!*.webp' > "$RUNNER_TEMP/diff.txt"
+          python3 - <<'PY'
+          import os, re
+          t = os.environ["RUNNER_TEMP"]
+          rd = lambda f: open(os.path.join(t, f), errors="replace").read() if os.path.exists(os.path.join(t, f)) else ""
+          def emit(kind, title, text):
+              text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::{kind} title={title}::{text}")
+          log = re.sub(r"\x1b\[[0-9;]*m", "", rd("out.log")).splitlines()
+          emit("error", "rc", "exit code " + rd("rc").strip() + "\n" + rd("stat.txt")[-3000:])
+          blocks = []
+          for i, l in enumerate(log):
+              if "What went wrong" in l:
+                  blocks.append("\n".join(log[i:i + 30]))
+          errs = [l for l in log if re.match(r"^(e: |error|ERROR|.*: error|.*FAILED|.*> Task .* FAILED|make: \*\*\*|FAILURE:|Caused by:|Found \d+ vulnerab|Name .*Version .*ID|\S+ +\S+ +(PYSEC|GHSA|CVE)-)", l.strip())]
+          if errs:
+              blocks.append("\n".join(dict.fromkeys(errs)))
+          for b in blocks[:6]:
+              emit("error", "gradle", b[:6000])
+          emit("error", "tail", "\n".join(log[-80:])[-6000:])
+          diff = rd("diff.txt")
+          for k in range(0, min(len(diff), 60000), 6000):
+              emit("warning" if k < 60000 else "notice", "diff", diff[k:k + 6000])
+          PY
+      - name: Push back
+        if: always() && env.PUSH_TO != ''
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --cached --binary HEAD -- . ':!.github/workflows/zz-remote-run.yml' > "$RUNNER_TEMP/patch.bin"
+          if [ ! -s "$RUNNER_TEMP/patch.bin" ]; then echo "::notice title=push::nothing to push"; exit 0; fi
+          git reset -q --hard HEAD~1
+          git apply --index "$RUNNER_TEMP/patch.bin"
+          git commit -q -m "Raise the Kotlin language and API version to 2.2 (Kotlin 2.5 drops 2.0)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" -m "Claude-Session: https://claude.ai/code/session_01NQ7ZPyvJwu3qMzZ9FWAgFX"
+          git push origin "HEAD:refs/heads/$PUSH_TO" && echo "::notice title=push::pushed $(git rev-parse --short HEAD) to $PUSH_TO"
